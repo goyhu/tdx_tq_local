@@ -6,7 +6,7 @@
 
 - **纯异步** — `async with TdxClient() as c:` 模式，基于 `aiohttp.ClientSession`
 - **连接池 + 并发控制** — 默认 10 路并发信号量，复用 TCP 连接
-- **自动分块** — stock_list 超过 500 只自动分片，`asyncio.gather` 并发请求后合并结果
+- **自动分块并发** — stock_list 超过 100 只自动分片，`asyncio.gather` 并发请求后合并结果。K 线按 `24000//count` 动态确定每块最大只数，规避服务端数据点上限
 - **编码容错** — 响应优先 UTF-8，失败自动降级 GBK
 - **覆盖全面** — 行情 / 基础信息 / 板块 CRUD / 财务专业数据 / 股本 IPO ETF / 刷新下载 / 交互 / 交易账户 / 公式系统，共 69 个公开方法
 - **零外部依赖（除 aiohttp）** — 仅需 `pip install aiohttp`
@@ -62,7 +62,7 @@ asyncio.run(main())
 | 方法 | 说明 |
 |------|------|
 | `get_snapshot(stock_code)` | 实时快照（五档盘口、现价、涨跌幅等） |
-| `get_kline(stock_list, period, count, ...)` | K 线数据，>500 只自动分块 |
+| `get_kline(stock_list, period, count, ...)` | K 线数据，按 24000//count 动态分块 |
 | `fetch_kline(code, **kwargs)` | 单只简化 K 线 `{timestamps, open, ...}` |
 | `fetch_kline_batch(codes, **kwargs)` | 多只简化 K 线 `{code: {timestamps, ...}}` |
 | `get_price_volume(stock_list)` | 批量最新价 + 成交量 |
@@ -187,9 +187,15 @@ asyncio.run(main())
 | 常量 | 默认值 | 说明 |
 |------|--------|------|
 | `_URL` | `http://127.0.0.1:17709/` | TDX 插件地址 |
-| `_MAX_BATCH_SIZE` | `500` | 分块阈值 |
-| `_MAX_CONCURRENCY` | `10` | 最大并发数 |
+| `_MAX_PER_REQUEST` | `100` | 单次请求最大股票数（服务端限制，价格类无限制用 500 更快） |
+| `_MAX_KLINE_POINTS` | `24000` | K 线单请求数据点上界，`max_per=min(100, 24000//count)` |
+| `_MIN_CHUNK_SIZE` | `100` | 超过此数才分块并发（收益 > 开销的临界点） |
+| `_POOL_SIZE` | `10` | 连接池 / 并发上限 |
 | `_TIMEOUT` | `30` | 请求超时秒数 |
+
+**分块策略：** 当列表长度 > `_MIN_CHUNK_SIZE`(100) 时自动分块，
+块大小 = `min(mpr, max(100, ceil(总数 / _POOL_SIZE)))`（`mpr` 默认 100，K 线按 24000//count 动态计算），
+确保不触发服务端数据点上限。也支持 `max_per_request` 覆写（如 `get_price_volume` 用 500）。
 
 ## 完整示例
 

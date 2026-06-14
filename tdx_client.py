@@ -1,5 +1,6 @@
 import asyncio
 import json
+import warnings
 from typing import Any
 
 import aiohttp
@@ -9,8 +10,10 @@ class TdxClient:
   """通达信 JSON-RPC 异步客户端，通过 aiohttp 连接本地 TDX 插件服务"""
 
   _URL = "http://127.0.0.1:17709/"
-  _MAX_BATCH_SIZE = 500
-  _MAX_CONCURRENCY = 10
+  _MAX_PER_REQUEST = 100      # 单次请求最大股票数（服务端限制，除 price_volume 外均 100）
+  _MAX_KLINE_POINTS = 24000   # K 线单请求最大数据点
+  _MIN_CHUNK_SIZE = 100        # 超过此数才分块并发
+  _POOL_SIZE = 10              # 连接池 / 并发上限
   _TIMEOUT = 30
 
   def __init__(self):
@@ -25,9 +28,9 @@ class TdxClient:
     await self.close()
 
   async def start(self):
-    """初始化 aiohttp 会话，连接数限制 = _MAX_CONCURRENCY"""
+    """初始化 aiohttp 会话，连接数限制 = _POOL_SIZE"""
     self._session = aiohttp.ClientSession(
-      connector=aiohttp.TCPConnector(limit=self._MAX_CONCURRENCY, force_close=False),
+      connector=aiohttp.TCPConnector(limit=self._POOL_SIZE, force_close=False),
       headers={"Content-Type": "application/json; charset=utf-8"},
     )
 
@@ -60,19 +63,25 @@ class TdxClient:
       raise RuntimeError(f"TDX error ({eid}): {r.get('Error', 'unknown')}")
     return r.get("Value") if "Value" in r else r
 
-  async def _batch(self, method: str, params: dict, timeout: int | None = None) -> Any:
-    """列表超 _MAX_BATCH_SIZE（500）时自动分块并发，信号量限制 _MAX_CONCURRENCY（10）路"""
-    bk = next((k for k, v in params.items() if isinstance(v, list) and len(v) > self._MAX_BATCH_SIZE), None)
+  async def _batch(self, method: str, params: dict, timeout: int | None = None,
+                   max_per_request: int | None = None) -> Any:
+    """列表超 _MIN_CHUNK_SIZE(100) 时自动分块并发，连接池限制并发数
+
+    max_per_request: 覆盖 _MAX_PER_REQUEST（默认 100，匹配服务端上限）
+    """
+    bk = next((k for k, v in params.items() if isinstance(v, list) and len(v) > self._MIN_CHUNK_SIZE), None)
     if bk is None:
       return await self._rpc(method, params, timeout)
-    chunks = [params[bk][i:i + self._MAX_BATCH_SIZE] for i in range(0, len(params[bk]), self._MAX_BATCH_SIZE)]
-    sem = asyncio.Semaphore(self._MAX_CONCURRENCY)
-
-    async def _call(chunk):
-      async with sem:
-        return await self._rpc(method, {**params, bk: chunk}, timeout)
-
-    results = await asyncio.gather(*[_call(c) for c in chunks], return_exceptions=True)
+    total = len(params[bk])
+    mpr = max_per_request or self._MAX_PER_REQUEST
+    chunk_size = min(mpr, max(self._MIN_CHUNK_SIZE, -(-total // self._POOL_SIZE)))
+    chunks = [params[bk][i:i + chunk_size] for i in range(0, total, chunk_size)]
+    if len(chunks) <= 1:
+      return await self._rpc(method, params, timeout)
+    results = await asyncio.gather(
+      *(self._rpc(method, {**params, bk: c}, timeout) for c in chunks),
+      return_exceptions=True,
+    )
     merged = {}
     errors = []
     for r in results:
@@ -80,8 +89,10 @@ class TdxClient:
         errors.append(r)
       elif isinstance(r, dict):
         merged.update(r)
-    if not merged and errors:
-      raise errors[-1]
+    if errors:
+      if not merged:
+        raise errors[0]
+      warnings.warn(f"{method}: {len(errors)}/{len(chunks)} chunks failed, data may be incomplete")
     return merged
 
   # ------------------------------------------------------------------
@@ -104,18 +115,20 @@ class TdxClient:
     """获取单只股票实时快照（五档盘口、现价、涨跌幅、成交量等）"""
     return await self._rpc("get_market_snapshot", {"stock_code": stock_code, "field_list": field_list or []})
 
-  async def get_kline(self, stock_list: list, period: str = "1d", count: int = 500,
+  async def get_kline(self, stock_list: list, period: str = "1d", count: int = 200,
                       start_time: str = "", end_time: str = "",
                       dividend_type: str = "front") -> Any:
-    """获取 K 线数据，支持多只股票，>500 只自动分块
+    """获取 K 线数据，支持多只股票
 
+    自动按 count 动态分块（~24000 数据点上限），并发补齐。
     period: 1m/5m/15m/30m/1h/1d/1w/1mon/1q/1y
     dividend_type: none 不复权 / front 前复权 / back 后复权
     """
     params = {"stock_list": stock_list, "period": period, "count": count, "dividend_type": dividend_type}
     if start_time: params["start_time"] = start_time
     if end_time: params["end_time"] = end_time
-    return await self._batch("get_market_data", params)
+    max_per = min(self._MAX_PER_REQUEST, max(1, self._MAX_KLINE_POINTS // count))
+    return await self._batch("get_market_data", params, max_per_request=max_per)
 
   async def fetch_kline(self, code: str, **kwargs) -> dict | None:
     """获取单只 K 线（简化版），返回 {timestamps, open, high, low, close, volume, amount}"""
@@ -247,19 +260,15 @@ class TdxClient:
 
     字段示例: FN001=基本每股收益 FN002=净利润 FN010=营业收入
     """
-    params = {"stock_list": stock_list, "table_list": field_list, "start_time": start_time}
-    if end_time: params["end_time"] = end_time
+    params = {"stock_list": stock_list, "table_list": field_list, "start_time": start_time, "end_time": end_time}
     if report_type: params["report_type"] = report_type
     return self._fmt_fin(await self._batch("get_financial_data", params))
 
   async def get_financial_data_latest(self, stock_list: list, field_list: list) -> dict:
-    """获取最新一期财务数据"""
-    try:
-      return await self._rpc("get_financial_data_by_date", {
-        "stock_list": stock_list, "table_list": field_list, "year": 0, "mmdd": 0,
-      })
-    except Exception:
-      return {}
+    """获取最新一期财务数据（自动分块补齐）"""
+    return await self._batch("get_financial_data_by_date", {
+      "stock_list": stock_list, "table_list": field_list, "year": 0, "mmdd": 0,
+    })
 
   async def get_financial_data_by_date(self, stock_list: list, field_list: list,
                                        year: int = 0, mmdd: int = 0) -> Any:
@@ -271,10 +280,10 @@ class TdxClient:
   async def get_gpjy_value(self, stock_list: list, field_list: list,
                            start_time: str = "", end_time: str = "") -> dict:
     """获取个股经营数据（GP01=股东户数 GP06=融资融券余额）"""
-    params = {"stock_list": stock_list, "table_list": field_list}
-    if start_time: params["start_time"] = start_time
-    if end_time: params["end_time"] = end_time
-    return await self._batch("get_gpjy_value", params)
+    return await self._batch("get_gpjy_value", {
+      "stock_list": stock_list, "table_list": field_list,
+      "start_time": start_time, "end_time": end_time,
+    })
 
   async def get_gpjy_value_by_date(self, stock_list: list, field_list: list,
                                    year: int = 0, mmdd: int = 0) -> dict:
@@ -286,10 +295,10 @@ class TdxClient:
   async def get_bkjy_value(self, stock_list: list, field_list: list,
                            start_time: str = "", end_time: str = "") -> dict:
     """获取板块经营数据（BK05=板块市盈率 BK06=板块市净率）"""
-    params = {"stock_list": stock_list, "table_list": field_list}
-    if start_time: params["start_time"] = start_time
-    if end_time: params["end_time"] = end_time
-    return await self._batch("get_bkjy_value", params)
+    return await self._batch("get_bkjy_value", {
+      "stock_list": stock_list, "table_list": field_list,
+      "start_time": start_time, "end_time": end_time,
+    })
 
   async def get_bkjy_value_by_date(self, stock_list: list, field_list: list,
                                    year: int = 0, mmdd: int = 0) -> dict:
@@ -301,10 +310,10 @@ class TdxClient:
   async def get_scjy_value(self, field_list: list,
                            start_time: str = "", end_time: str = "") -> dict:
     """获取市场经营数据（SC01=沪深总市值 SC02=沪深流通市值）"""
-    params = {"table_list": field_list}
-    if start_time: params["start_time"] = start_time
-    if end_time: params["end_time"] = end_time
-    return await self._rpc("get_scjy_value", params)
+    return await self._rpc("get_scjy_value", {
+      "table_list": field_list,
+      "start_time": start_time, "end_time": end_time,
+    })
 
   async def get_scjy_value_by_date(self, field_list: list, year: int = 0, mmdd: int = 0) -> dict:
     """按日期获取市场经营数据"""

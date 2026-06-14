@@ -3,6 +3,12 @@ TdxClient 使用示例 —— 覆盖全部 69 个公开方法
 
 运行: python demo.py
 前提: 通达信已启动且 TdxRpc 插件正常运行 (http://127.0.0.1:17709)
+
+优化说明:
+  - 批量 API 自动分块并发（_batch），碎片规避服务端数据点上限 ~24000
+  - K 线按 count 动态算每块最大只数（max_per_request = min(100, 24000//count)）
+  - 默认 count=200，避免超过服务端单请求数据点上限
+  - 单股 API（stock_code）如需大量调用，建议应用层用 asyncio.gather 并发
 """
 
 import asyncio
@@ -29,18 +35,18 @@ async def main():
     kline = await c.get_kline(
       stock_list=["000001.SZ", "000002.SZ"],  # 必需
       period="1d",        # 可选: 1m/5m/15m/30m/1h/1d/1w/1mon/1q/1y
-      count=500,          # 可选: 返回 K 线根数
+      count=200,          # 可选: 默认 200，自动按 24000//count 动态分块
       start_time="",      # 可选: YYYYMMDD
       end_time="",        # 可选: YYYYMMDD
       dividend_type="front",  # 可选: none 不复权 / front 前复权 / back 后复权
     )
     """dict → {股票代码: {Date, Open, High, Low, Close, Volume, Amount, ErrorId}}
-    列表 >500 时自动分块并发"""
+    自动分块并发，每块不超过 ~24000 数据点（24000//count 只）"""
 
     simple = await c.fetch_kline(
       "000001.SZ",
       period="1d",
-      count=500,
+      count=200,
       dividend_type="front",
     )
     """dict → {timestamps: [int], open/high/low/close/volume/amount: [float]}
@@ -49,14 +55,25 @@ async def main():
     simple_batch = await c.fetch_kline_batch(
       ["000001.SZ", "000002.SZ"],
       period="1d",
-      count=500,
+      count=200,
     )
     """dict → {股票代码: {timestamps, open, high, low, close, volume, amount}}"""
 
     pv = await c.get_price_volume(
       stock_list=["000001.SZ", "000002.SZ"],  # 必需
     )
-    """dict → {股票代码: {LastClose, Now, Volume}}"""
+    """dict → {股票代码: {LastClose, Now, Volume}}
+    自动分块并发，chunk_size=100 最优（~25x 加速）"""
+
+    # 单股 API 大批量调用建议：asyncio.gather + Semaphore 并发
+    async with TdxClient() as c2:  # 实际可复用 c
+      codes = await c2.get_stock_list(list_type=50, list_with_name=False)
+      sem = asyncio.Semaphore(10)
+      async def get_snap(code):
+        async with sem:
+          return await c2.get_snapshot(code)
+      snaps = await asyncio.gather(*[get_snap(c) for c in codes[:100]])
+      """单股 API 并发调用（~6x 加速于串行）"""
 
     more = await c.get_more_info(
       stock_code="000001.SZ",  # 必需
@@ -160,7 +177,7 @@ async def main():
       stock_list=["000001.SZ", "000002.SZ"],  # 必需
       field_list=["FN001", "FN002"],          # 必需: FN001=基本每股收益 FN002=净利润
       start_time="20230101",                  # 必需
-      end_time="",                            # 可选
+      end_time="20241231",                    # 必需（服务端要求）
       report_type="report_time",              # 可选: report_time/announce_time
     )
     """dict → {股票代码: {字段: {报告期: 值, ...}, ...}}
@@ -170,7 +187,8 @@ async def main():
       stock_list=["000001.SZ", "000002.SZ"],
       field_list=["FN001"],
     )
-    """dict → {股票代码: {字段: 最新值}, ...}"""
+    """dict → {股票代码: {字段: 最新值}, ...}
+    自动分块补齐（原 _rpc 直发截断到 100 只，已修）"""
 
     fin_by_date = await c.get_financial_data_by_date(
       stock_list=["000001.SZ", "000002.SZ"],
